@@ -238,6 +238,20 @@
   .el-sub{font-size:12px;color:var(--text-dim);margin-top:-6px;}
   .el-card input{background:var(--surface);border:1px solid var(--border);color:var(--text);padding:11px 13px;border-radius:var(--radius-sm);font-family:inherit;font-size:16px;outline:none;}
   .el-msg{font-size:12.5px;color:var(--text-dim);line-height:1.6;min-height:1em;}
+  .year-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;}
+  .year-nav{display:flex;align-items:center;gap:8px;font-size:13px;}
+  .year-nav .nav-btn[disabled]{opacity:.3;pointer-events:none;}
+  .year-verdict{font-size:13px;color:var(--text-dim);margin-bottom:10px;}
+  .year-verdict .arrow{font-size:16px;color:var(--text);font-weight:800;}
+  .year-verdict b{color:var(--text);}
+  .year-legend{display:flex;gap:14px;font-size:11px;color:var(--text-faint);margin-top:6px;flex-wrap:wrap;}
+  .year-legend i{display:inline-block;vertical-align:middle;margin-left:5px;}
+  .lg-bar{width:8px;height:10px;background:var(--accent);opacity:.25;}
+  .lg-line{width:16px;height:2.2px;background:var(--accent);}
+  .lg-dash{width:16px;border-top:1.5px dashed var(--text-dim);}
+  .year-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:14px;text-align:center;}
+  .year-stats .num{font-size:16px;font-weight:800;}
+  .year-stats .lbl{font-size:10.5px;color:var(--text-faint);}
   @media (max-width:600px){
     .hero h1{font-size:28px;}
     .stats{gap:10px;}
@@ -1165,6 +1179,7 @@ function renderDashboard(){
       <div class="dash-tile"><div class="big-num mono">${monthPct}%</div><div class="lbl">هذا الشهر</div></div>
       <div class="dash-tile"><div class="big-num mono">${state.habits.length}</div><div class="lbl">عدد العادات</div></div>
     </div>
+    ${renderYearCard()}
     <div class="hist-card">
       <div class="habit-name" style="margin-bottom:10px;">الاتجاه العام (آخر 10 أسابيع)</div>
       ${renderTrendChart()}
@@ -1203,6 +1218,82 @@ function computeWeeklyTrend(weeksCount){
   }
   return points;
 }
+// ---------- Year view: am I on track? ----------
+let yearChartYear = new Date().getFullYear();
+const YEAR_TARGET = 80;
+const AR_MONTHS = ['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'];
+window.shiftYear = function(d){ yearChartYear += d; render(); };
+function firstTrackedDay(){ const s = state.habits.map(startOf).sort()[0]; return s || todayStr(); }
+function daysOfYear(y){ const out=[]; for(let d=`${y}-01-01`; d<=`${y}-12-31`; d=addDays(d,1)) out.push(d); return out; }
+function renderYearCard(){
+  if(!state.habits.length) return '';
+  const y = yearChartYear, today = todayStr(), first = firstTrackedDay();
+  const minYear = parseInt(first.slice(0,4)), maxYear = new Date().getFullYear();
+  const days = daysOfYear(y);
+  const daily = days.map(d=> (d<first || d>today) ? null : windowPct([d]));
+  const rolling = days.map((d,i)=>{
+    if(d<first || d>today) return null;
+    const win = days.slice(Math.max(0,i-13), i+1).filter(x=>x>=first);
+    return windowPct(win);
+  });
+  const tracked = days.filter(d=>d>=first && d<=today);
+  if(!tracked.length){
+    return `<div class="hist-card"><div class="year-head"><div class="habit-name">مسارك خلال ${y}</div>${yearNav(y,minYear,maxYear)}</div><div class="empty-state" style="padding:20px 0">ما فيه بيانات لهالسنة</div></div>`;
+  }
+  const yearPct = windowPct(tracked) ?? 0;
+  const months = AR_MONTHS.map((name,m)=>{
+    const md = tracked.filter(d=>parseInt(d.slice(5,7))===m+1);
+    return { name, pct: md.length ? windowPct(md) : null };
+  }).filter(x=>x.pct!==null);
+  const best = months.reduce((a,b)=> b.pct>a.pct?b:a, months[0]);
+  const worst = months.reduce((a,b)=> b.pct<a.pct?b:a, months[0]);
+  const aboveTarget = daily.filter(v=>v!==null && v>=YEAR_TARGET).length;
+  // trend: last 30 tracked days vs the 30 before
+  const last30 = tracked.slice(-30), prev30 = tracked.slice(-60,-30);
+  const a = windowPct(last30), b = prev30.length>=7 ? windowPct(prev30) : null;
+  let verdict = '', arrow = '';
+  if(b===null){ verdict = 'ما فيه بيانات كافية للمقارنة بعد'; }
+  else {
+    const diff = a - b;
+    if(diff >= 3){ arrow='↑'; verdict = `ماشي للأحسن: آخر 30 يوم ${a}% مقابل ${b}% قبلها (+${diff})`; }
+    else if(diff <= -3){ arrow='↓'; verdict = `فيه تراجع: آخر 30 يوم ${a}% مقابل ${b}% قبلها (${diff})`; }
+    else { arrow='→'; verdict = `ثابت: آخر 30 يوم ${a}% مقابل ${b}% قبلها`; }
+  }
+  const status = a >= YEAR_TARGET ? 'فوق الهدف' : a >= YEAR_TARGET-15 ? 'قريب من الهدف' : 'تحت الهدف';
+  // chart
+  const w = 640, h = 200, padL = 30, padR = 8, padT = 12, padB = 24;
+  const plotW = w-padL-padR, plotH = h-padT-padB, n = days.length, bw = plotW/n;
+  const X = i => padL + i*bw + bw/2, Y = v => padT + plotH - (v/100)*plotH;
+  const grid = [0,50,100].map(v=>`<line x1="${padL}" y1="${Y(v)}" x2="${w-padR}" y2="${Y(v)}" stroke="var(--border)"/><text x="${padL-5}" y="${Y(v)+3}" font-size="9" fill="var(--text-faint)" text-anchor="end" font-family="JetBrains Mono, monospace">${v}</text>`).join('');
+  const target = `<line x1="${padL}" y1="${Y(YEAR_TARGET)}" x2="${w-padR}" y2="${Y(YEAR_TARGET)}" stroke="var(--text-dim)" stroke-dasharray="4 3"/><text x="${w-padR}" y="${Y(YEAR_TARGET)-4}" font-size="9" fill="var(--text-dim)" text-anchor="end">الهدف ${YEAR_TARGET}%</text>`;
+  const bars = daily.map((v,i)=> v===null ? '' : `<rect x="${(padL+i*bw).toFixed(2)}" y="${Y(v).toFixed(1)}" width="${Math.max(0.6,bw-0.3).toFixed(2)}" height="${(padT+plotH-Y(v)).toFixed(1)}" fill="var(--accent)" opacity="${v>=YEAR_TARGET?0.28:0.12}"><title>${days[i]} · ${v}%</title></rect>`).join('');
+  let path='', started=false;
+  rolling.forEach((v,i)=>{ if(v===null){ started=false; return; } path += (started?'L':'M') + X(i).toFixed(1)+','+Y(v).toFixed(1)+' '; started=true; });
+  const monthTicks = AR_MONTHS.map((m,i)=>{ const idx = days.indexOf(`${y}-${String(i+1).padStart(2,'0')}-01`); return `<line x1="${padL+idx*bw}" y1="${padT+plotH}" x2="${padL+idx*bw}" y2="${padT+plotH+3}" stroke="var(--border)"/><text x="${(padL+(idx+15)*bw).toFixed(1)}" y="${h-6}" font-size="8.5" fill="var(--text-faint)" text-anchor="middle">${m}</text>`; }).join('');
+  const ti = days.indexOf(today);
+  const todayMark = ti>=0 ? `<line x1="${X(ti)}" y1="${padT}" x2="${X(ti)}" y2="${padT+plotH}" stroke="var(--text-faint)" stroke-dasharray="2 2"/>` : '';
+  return `
+    <div class="hist-card">
+      <div class="year-head"><div class="habit-name">مسارك خلال ${y}</div>${yearNav(y,minYear,maxYear)}</div>
+      <div class="year-verdict"><span class="arrow">${arrow}</span> ${verdict}${b!==null?` · <b>${status}</b>`:''}</div>
+      <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;direction:ltr">
+        ${grid}${bars}${target}${todayMark}
+        <path d="${path}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linejoin="round"/>
+        ${monthTicks}
+      </svg>
+      <div class="year-legend"><span><i class="lg-bar"></i>كل يوم</span><span><i class="lg-line"></i>متوسط آخر 14 يوم</span><span><i class="lg-dash"></i>الهدف</span></div>
+      <div class="year-stats">
+        <div><div class="num mono">${yearPct}%</div><div class="lbl">متوسط السنة</div></div>
+        <div><div class="num">${best.name}</div><div class="lbl">أفضل شهر · ${best.pct}%</div></div>
+        <div><div class="num">${worst.name}</div><div class="lbl">أضعف شهر · ${worst.pct}%</div></div>
+        <div><div class="num mono">${aboveTarget}</div><div class="lbl">يوم فوق الهدف</div></div>
+      </div>
+    </div>`;
+}
+function yearNav(y,minYear,maxYear){
+  return `<div class="year-nav"><button class="nav-btn" ${y>=maxYear?'disabled':''} onclick="shiftYear(1)">‹</button><span class="mono">${y}</span><button class="nav-btn" ${y<=minYear?'disabled':''} onclick="shiftYear(-1)">›</button></div>`;
+}
+
 function renderTrendChart(){
   const points = computeWeeklyTrend(10);
   const w = 640, h = 160, padL = 32, padR = 10, padT = 14, padB = 24;
