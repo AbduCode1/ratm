@@ -344,8 +344,9 @@ async function loadFirebase(){
     import(base+'firebase-app.js'), import(base+'firebase-auth.js'), import(base+'firebase-firestore.js')
   ]);
   const a = app.initializeApp(firebaseConfig);
-  cloud.auth = auth.getAuth(a);
-  try{ await auth.setPersistence(cloud.auth, auth.browserLocalPersistence); }catch(e){}
+  try{
+    cloud.auth = auth.initializeAuth(a, { persistence: [auth.indexedDBLocalPersistence, auth.browserLocalPersistence], popupRedirectResolver: auth.browserPopupRedirectResolver });
+  }catch(e){ cloud.auth = auth.getAuth(a); }
   cloud.db = fs.getFirestore(a);
   cloud.fb = { ...auth, ...fs };
   return cloud.fb;
@@ -395,6 +396,8 @@ async function startSync(user){
       if(ch){ await saveMeta(); await reloadFromLocal(); }
     }, (e)=>{ console.error('sync listen', e); setCloudStatus('error'); });
     setCloudStatus('on');
+    try{ localStorage.setItem('ratm-cloud-on','1'); }catch(e){}
+    ensureAutoLogin(user);
   }catch(e){ console.error('sync start', e); setCloudStatus('error'); }
 }
 window.cloudAction = async function(){
@@ -402,6 +405,8 @@ window.cloudAction = async function(){
     if(cloud.status==='on' && cloud.user){
       if(!confirm('تسجيل الخروج من المزامنة؟ بياناتك تبقى محفوظة على هذا الجهاز.')) return;
       if(cloud.unsub) cloud.unsub(); cloud.unsub = null;
+      await localSet('ratm-autologin', '');
+      try{ localStorage.removeItem('ratm-cloud-on'); }catch(e){}
       await cloud.fb.signOut(cloud.auth); cloud.user = null; setCloudStatus('off');
       showToast('تم تسجيل الخروج'); return;
     }
@@ -419,15 +424,48 @@ window.cloudAction = async function(){
     if(!(e && e.code==='auth/popup-closed-by-user')) showToast('تعذّر تسجيل الدخول: ' + ((e && e.code) || 'خطأ'));
   }
 };
+// Silent re-login: iOS home-screen apps sometimes drop the Firebase session, so after the first
+// Google sign-in the account also gets a random password, kept on this device and in the user's
+// own Firestore doc (readable only by them). On launch, if the session is gone, we sign in with it.
+async function getAutoCreds(){ try{ const r = await storage.get('ratm-autologin'); return (r && r.value) ? JSON.parse(r.value) : null; }catch(e){ return null; } }
+function randomSecret(){ const a = new Uint8Array(24); crypto.getRandomValues(a); return Array.from(a, b=>b.toString(16).padStart(2,'0')).join(''); }
+async function ensureAutoLogin(user){
+  try{
+    const fb = cloud.fb; if(!user.email) return;
+    const local = await getAutoCreds();
+    if(local && local.uid===user.uid) return;
+    const ref = fb.doc(cloud.db, 'users', user.uid, 'meta', 'autologin');
+    const snap = await fb.getDoc(ref);
+    if(snap.exists() && snap.data().pw){
+      await localSet('ratm-autologin', JSON.stringify({ uid:user.uid, email:snap.data().email, pw:snap.data().pw })); return;
+    }
+    const pw = randomSecret();
+    const hasPw = (user.providerData||[]).some(p=>p.providerId==='password');
+    if(hasPw) await fb.updatePassword(user, pw);
+    else await fb.linkWithCredential(user, fb.EmailAuthProvider.credential(user.email, pw));
+    await fb.setDoc(ref, { email:user.email, pw, createdAt: Date.now() });
+    await localSet('ratm-autologin', JSON.stringify({ uid:user.uid, email:user.email, pw }));
+  }catch(e){ console.warn('auto-login setup', e && e.code || e); }
+}
+function firstAuthState(){ return new Promise(res=>{ const off = cloud.fb.onAuthStateChanged(cloud.auth, u=>{ off(); res(u); }); }); }
 async function initCloud(){
+  let wasOn = false; try{ wasOn = localStorage.getItem('ratm-cloud-on')==='1'; }catch(e){}
+  const creds = await getAutoCreds();
+  if(wasOn || creds) setCloudStatus('loading');
   try{
     const fb = await loadFirebase();
     try{ await fb.getRedirectResult(cloud.auth); }catch(e){}
-    fb.onAuthStateChanged(cloud.auth, (user)=>{
-      if(user && (!cloud.user || cloud.user.uid !== user.uid)){ startSync(user); if(justSignedIn){ justSignedIn=false; showToast('تم تفعيل المزامنة ✓'); } }
-      else if(!user){ cloud.user = null; setCloudStatus('off'); }
+    let user = await firstAuthState();
+    if(!user && creds && creds.email && creds.pw){
+      try{ user = (await fb.signInWithEmailAndPassword(cloud.auth, creds.email, creds.pw)).user; }
+      catch(e){ console.warn('silent sign-in failed', e && e.code); }
+    }
+    if(!user) setCloudStatus('off');
+    fb.onAuthStateChanged(cloud.auth, (u)=>{
+      if(u && (!cloud.user || cloud.user.uid !== u.uid)){ startSync(u); if(justSignedIn){ justSignedIn=false; showToast('تم تفعيل المزامنة ✓'); } }
+      else if(!u){ cloud.user = null; setCloudStatus('off'); }
     });
-  }catch(e){ console.warn('cloud unavailable (offline?)', e); }
+  }catch(e){ console.warn('cloud unavailable (offline?)', e); setCloudStatus(cloud.user ? 'on' : 'off'); }
 }
 
 if('serviceWorker' in navigator){
