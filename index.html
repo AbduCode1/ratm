@@ -232,6 +232,12 @@
   .hijri-sub{font-size:11.5px;font-weight:400;color:var(--text-dim);display:block;}
   .cal-day .hday{font-size:8.5px;color:var(--text-faint);line-height:1;margin-top:1px;}
   .cal-day.selected .hday{color:var(--accent-contrast);opacity:.7;}
+  .el-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:200;padding:20px;}
+  .el-card{background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);padding:22px;width:100%;max-width:360px;display:flex;flex-direction:column;gap:10px;}
+  .el-title{font-size:17px;font-weight:800;}
+  .el-sub{font-size:12px;color:var(--text-dim);margin-top:-6px;}
+  .el-card input{background:var(--surface);border:1px solid var(--border);color:var(--text);padding:11px 13px;border-radius:var(--radius-sm);font-family:inherit;font-size:16px;outline:none;}
+  .el-msg{font-size:12.5px;color:var(--text-dim);line-height:1.6;min-height:1em;}
   @media (max-width:600px){
     .hero h1{font-size:28px;}
     .stats{gap:10px;}
@@ -410,6 +416,7 @@ window.cloudAction = async function(){
       await cloud.fb.signOut(cloud.auth); cloud.user = null; setCloudStatus('off');
       showToast('تم تسجيل الخروج'); return;
     }
+    if(isIOSHomeApp()){ openEmailLogin(); return; }
     setCloudStatus('loading');
     const fb = await loadFirebase();
     const provider = new fb.GoogleAuthProvider();
@@ -422,7 +429,63 @@ window.cloudAction = async function(){
   }catch(e){
     console.error('sign-in', e); setCloudStatus(cloud.user ? 'on' : 'off');
     if(!(e && e.code==='auth/popup-closed-by-user')) showToast('تعذّر تسجيل الدخول: ' + ((e && e.code) || 'خطأ'));
+    if(!(e && e.code==='auth/popup-closed-by-user')) openEmailLogin();
   }
+};
+// Google sign-in can't finish inside an iPhone home-screen app (the popup loses its state),
+// so there we sign in with email + password instead — same account, same data.
+function isIOSHomeApp(){
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform==='MacIntel' && navigator.maxTouchPoints>1);
+  const standalone = window.navigator.standalone === true || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+  return ios && standalone;
+}
+function openEmailLogin(){
+  closeEmailLogin();
+  const last = (()=>{ try{ return localStorage.getItem('ratm-last-email')||''; }catch(e){ return ''; } })();
+  const box = document.createElement('div');
+  box.id = 'email-login';
+  box.className = 'el-backdrop';
+  box.innerHTML = `
+    <div class="el-card">
+      <div class="el-title">تسجيل الدخول للمزامنة</div>
+      <div class="el-sub">نفس إيميل حساب جوجل اللي سجّلت فيه من قبل</div>
+      <input type="email" id="el-email" placeholder="الإيميل" autocomplete="username" value="${escapeHtml(last)}" dir="ltr">
+      <input type="password" id="el-pw" placeholder="كلمة المرور" autocomplete="current-password" dir="ltr">
+      <button class="btn" onclick="emailSignIn()">دخول</button>
+      <button class="btn ghost sm" onclick="emailReset()">ما عندي كلمة مرور / نسيتها</button>
+      <button class="btn ghost sm" onclick="closeEmailLogin()">إلغاء</button>
+      <div class="el-msg" id="el-msg"></div>
+    </div>`;
+  document.body.appendChild(box);
+}
+window.closeEmailLogin = function(){ const b = document.getElementById('email-login'); if(b) b.remove(); };
+function elMsg(t){ const m = document.getElementById('el-msg'); if(m) m.textContent = t; }
+window.emailSignIn = async function(){
+  const email = document.getElementById('el-email').value.trim(), pw = document.getElementById('el-pw').value;
+  if(!email || !pw){ elMsg('اكتب الإيميل وكلمة المرور'); return; }
+  elMsg('جاري الدخول…');
+  try{
+    const fb = await loadFirebase();
+    justSignedIn = true;
+    const cred = await fb.signInWithEmailAndPassword(cloud.auth, email, pw);
+    try{ localStorage.setItem('ratm-last-email', email); }catch(e){}
+    await localSet('ratm-autologin', JSON.stringify({ uid:cred.user.uid, email, pw }));
+    try{ await fb.setDoc(fb.doc(cloud.db,'users',cred.user.uid,'meta','autologin'), { email, pw, createdAt: Date.now() }); }catch(e){}
+    closeEmailLogin();
+  }catch(e){
+    justSignedIn = false;
+    const c = e && e.code || '';
+    elMsg(c.includes('invalid-credential')||c.includes('wrong-password')||c.includes('user-not-found') ? 'الإيميل أو كلمة المرور غلط. لو ما عندك كلمة مرور اضغط الزر اللي تحت.' : 'تعذّر الدخول: ' + (c||'خطأ'));
+  }
+};
+window.emailReset = async function(){
+  const email = document.getElementById('el-email').value.trim();
+  if(!email){ elMsg('اكتب الإيميل أول'); return; }
+  try{
+    const fb = await loadFirebase();
+    await fb.sendPasswordResetEmail(cloud.auth, email);
+    elMsg('أرسلنا لك إيميل فيه رابط تحدد منه كلمة مرور. افتحه، حدّد كلمة المرور، وارجع هنا وسجّل دخول. (شيّك على الرسائل غير المرغوب فيها)');
+  }catch(e){ elMsg('تعذّر إرسال الإيميل: ' + ((e && e.code) || 'خطأ')); }
 };
 // Silent re-login: iOS home-screen apps sometimes drop the Firebase session, so after the first
 // Google sign-in the account also gets a random password, kept on this device and in the user's
@@ -433,12 +496,13 @@ async function ensureAutoLogin(user){
   try{
     const fb = cloud.fb; if(!user.email) return;
     const local = await getAutoCreds();
-    if(local && local.uid===user.uid) return;
     const ref = fb.doc(cloud.db, 'users', user.uid, 'meta', 'autologin');
     const snap = await fb.getDoc(ref);
     if(snap.exists() && snap.data().pw){
-      await localSet('ratm-autologin', JSON.stringify({ uid:user.uid, email:snap.data().email, pw:snap.data().pw })); return;
+      if(!local || local.uid!==user.uid || local.pw!==snap.data().pw) await localSet('ratm-autologin', JSON.stringify({ uid:user.uid, email:snap.data().email, pw:snap.data().pw }));
+      return;
     }
+    if(local && local.uid===user.uid) return;
     const pw = randomSecret();
     const hasPw = (user.providerData||[]).some(p=>p.providerId==='password');
     if(hasPw) await fb.updatePassword(user, pw);
